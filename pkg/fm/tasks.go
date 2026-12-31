@@ -36,6 +36,12 @@ type Task struct {
 	parseCommand    commandParser
 	dispatchCommand commandDispatcher
 
+	// framed 为 true 表示本会话已协商成带帧头的协议（版本 2）。
+	framed atomic.Bool
+
+	// Neither protocol has request IDs. Own the entire response, including
+	// upload body consumption, before starting a download producer.
+	responseMu sync.Mutex
 	producerMu sync.Mutex
 	accepting  bool
 	producers  sync.WaitGroup
@@ -55,12 +61,16 @@ const (
 	commandList commandOperation = iota
 	commandDownload
 	commandUpload
+	// commandHello 协商带帧头的协议，见 framed_protocol.go。
+	commandHello
 )
 
 type parsedCommand struct {
 	operation commandOperation
 	path      string
 	fileSize  uint64
+	// helloVersion 是对端在问候里声明的最高协议版本。
+	helloVersion byte
 }
 
 type commandParser func([]byte) (parsedCommand, error)
@@ -88,6 +98,8 @@ func NewFMClient(dependencies Dependencies) *Task {
 func (t *Task) DoTask(data *pb.IOStreamData) error {
 	command, err := t.parseCommand(data.GetData())
 	if err != nil {
+		t.responseMu.Lock()
+		defer t.responseMu.Unlock()
 		return t.sendInvalidData()
 	}
 
@@ -95,6 +107,16 @@ func (t *Task) DoTask(data *pb.IOStreamData) error {
 }
 
 func (t *Task) dispatchParsedCommand(command parsedCommand) error {
+	if command.operation > commandHello {
+		return nil
+	}
+	if command.operation != commandDownload {
+		t.responseMu.Lock()
+		defer t.responseMu.Unlock()
+		if err := context.Cause(t.context); err != nil {
+			return err
+		}
+	}
 	switch command.operation {
 	case commandList:
 		return t.listDir(command.path)
@@ -105,6 +127,8 @@ func (t *Task) dispatchParsedCommand(command parsedCommand) error {
 		return nil
 	case commandUpload:
 		return t.upload(command.path, command.fileSize)
+	case commandHello:
+		return t.acknowledgeHello(command.helloVersion)
 	}
 	return nil
 }
@@ -123,8 +147,24 @@ func defaultCommandParser(frame []byte) (parsedCommand, error) {
 		}
 		command.fileSize = binary.BigEndian.Uint64(frame[1:9])
 		command.path = string(frame[9:])
+	case commandHello:
+		if len(frame) < 2 {
+			return parsedCommand{}, errInvalidCommandData
+		}
+		command.helloVersion = frame[1]
 	}
 	return command, nil
+}
+
+// acknowledgeHello 应答问候并切换到双方都支持的最高版本。
+// 声明的版本低于 2 的对端得到版本 1 的应答，会话继续按旧协议工作。
+func (t *Task) acknowledgeHello(peerVersion byte) error {
+	version := byte(1)
+	if peerVersion >= framedProtocolVersion {
+		version = framedProtocolVersion
+		t.framed.Store(true)
+	}
+	return t.sender.Send(&pb.IOStreamData{Data: createHelloAcknowledgement(version)})
 }
 
 func (t *Task) sendInvalidData() error {
@@ -133,9 +173,11 @@ func (t *Task) sendInvalidData() error {
 }
 
 func (t *Task) startDownload(path string) bool {
+	t.responseMu.Lock()
 	t.producerMu.Lock()
-	if !t.accepting {
+	if !t.accepting || t.context.Err() != nil {
 		t.producerMu.Unlock()
+		t.responseMu.Unlock()
 		return false
 	}
 	t.producers.Add(1)
@@ -146,6 +188,7 @@ func (t *Task) startDownload(path string) bool {
 		defer func() {
 			active := t.active.Add(-1)
 			observeProducerCount(t.context, active)
+			t.responseMu.Unlock()
 			t.producers.Done()
 		}()
 		_ = t.download(path)

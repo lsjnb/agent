@@ -50,7 +50,7 @@ type terminalSession struct {
 func newTerminalHandler() terminalHandler {
 	return terminalHandler{
 		openStream: func(ctx context.Context) (pb.NezhaService_IOStreamClient, error) {
-			return client.IOStream(ctx)
+			return streamClient(ctx).IOStream(ctx)
 		},
 		startPTY:          pty.Start,
 		startKeepalive:    (*ioStreamWriteOwner).StartKeepalive,
@@ -73,6 +73,14 @@ func (h terminalHandler) run(parent context.Context, gates taskFeatureGates, tas
 		printf("Terminal 任务解析错误: %v", err)
 		return
 	}
+
+	// A dashboard upgrade is itself a stream task. Join only process
+	// owners on restart, including terminals from a previous connection.
+	parent, finish, ok := agentProcesses.begin(parent)
+	if !ok {
+		return
+	}
+	defer finish()
 
 	streamContext, cancelStream := context.WithCancelCause(parent)
 	stream, err := h.openStream(streamContext)
@@ -127,6 +135,12 @@ func (h terminalHandler) run(parent context.Context, gates taskFeatureGates, tas
 		receiverJoined = true
 	case <-parent.Done():
 		cause = context.Cause(parent)
+	// 流本身失效（保活帧发不出去）也要结束会话。只看上面两个协程不够：前台程序不读
+	// 标准输入时，一次大段粘贴会把接收协程卡在写 PTY 上，它不再调用 Recv，浏览器
+	// 断开也就无从得知；程序没有输出时发送协程同样察觉不到。会话和 shell 就一直留着。
+	// 走到 shutdown 之后 PTY 被关闭，卡住的写入随之返回。
+	case <-streamContext.Done():
+		cause = context.Cause(streamContext)
 	}
 	ptyErr, shutdownResult := session.shutdown(cause, producerJoined, receiverJoined)
 	println("terminal exit", terminal.StreamID, ptyErr, shutdownResult.Err)

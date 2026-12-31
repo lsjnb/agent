@@ -8,7 +8,6 @@ import (
 	"errors"
 	"hash"
 	"io"
-	"os"
 
 	"github.com/lsjnb/agent/model"
 	pb "github.com/lsjnb/agent/proto"
@@ -20,7 +19,7 @@ func fsTransferDownload(stream fsTransferStream, req *model.FsTransferRequest) {
 		sendXferErr(stream, "invalid path: "+err.Error())
 		return
 	}
-	info, err := os.Lstat(clean)
+	info, err := mcpPathInfo(clean)
 	if err != nil {
 		sendXferErr(stream, fsErrMsg(err))
 		return

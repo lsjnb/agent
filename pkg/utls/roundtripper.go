@@ -9,8 +9,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
-	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -68,6 +66,9 @@ type pendingConnKey struct {
 	dest string
 }
 
+// tlsDialTimeout 限定“建立 TCP 连接 + 完成 TLS 握手”的总时长。
+var tlsDialTimeout = 20 * time.Second
+
 var (
 	errEAGAIN        = errors.New("incorrect ALPN negotiated, try again with another ALPN")
 	errEAGAINTooMany = errors.New("incorrect ALPN negotiated")
@@ -75,7 +76,8 @@ var (
 )
 
 func (r *uTLSHTTPRoundTripperImpl) RoundTrip(req *http.Request) (*http.Response, error) {
-	req.Header = r.headers
+	req = req.Clone(req.Context())
+	req.Header = r.headers.Clone()
 
 	if req.URL.Scheme != "https" {
 		return r.backdropTransport.RoundTrip(req)
@@ -85,7 +87,7 @@ func (r *uTLSHTTPRoundTripperImpl) RoundTrip(req *http.Request) (*http.Response,
 		if effectivePort == "" {
 			effectivePort = "443"
 		}
-		if r.getShouldConnectWithH1(fmt.Sprintf("%v:%v", req.URL.Hostname(), effectivePort)) {
+		if r.getShouldConnectWithH1(net.JoinHostPort(req.URL.Hostname(), effectivePort)) {
 			resp, err := r.httpsH1Transport.RoundTrip(req)
 			if errors.Is(err, errEAGAIN) {
 				continue
@@ -113,13 +115,16 @@ func (r *uTLSHTTPRoundTripperImpl) getShouldConnectWithH1(domainName string) boo
 func (r *uTLSHTTPRoundTripperImpl) setShouldConnectWithH1(domainName string) {
 	r.accessConnectWithH1.Lock()
 	defer r.accessConnectWithH1.Unlock()
+	if len(r.connectWithH1) >= 1024 {
+		clear(r.connectWithH1)
+	}
 	r.connectWithH1[domainName] = true
 }
 
 func (r *uTLSHTTPRoundTripperImpl) clearShouldConnectWithH1(domainName string) {
 	r.accessConnectWithH1.Lock()
 	defer r.accessConnectWithH1.Unlock()
-	r.connectWithH1[domainName] = false
+	delete(r.connectWithH1, domainName)
 }
 
 func getPendingConnectionID(dest string, alpnIsH2 bool) pendingConnKey {
@@ -128,7 +133,19 @@ func getPendingConnectionID(dest string, alpnIsH2 bool) pendingConnKey {
 
 func (r *uTLSHTTPRoundTripperImpl) putConn(addr string, alpnIsH2 bool, conn net.Conn) {
 	connId := getPendingConnectionID(addr, alpnIsH2)
-	r.pendingConn[connId] = newUnclaimedConnection(conn, time.Minute)
+	if previous := r.pendingConn[connId]; previous != nil {
+		previous.tick()
+	}
+	pending := &unclaimedConnection{Conn: conn}
+	r.pendingConn[connId] = pending
+	time.AfterFunc(10*time.Second, func() {
+		r.accessDialingConnection.Lock()
+		if r.pendingConn[connId] == pending {
+			delete(r.pendingConn, connId)
+		}
+		r.accessDialingConnection.Unlock()
+		pending.tick()
+	})
 }
 
 func (r *uTLSHTTPRoundTripperImpl) getConn(addr string, alpnIsH2 bool) net.Conn {
@@ -143,15 +160,19 @@ func (r *uTLSHTTPRoundTripperImpl) getConn(addr string, alpnIsH2 bool) net.Conn 
 }
 
 func (r *uTLSHTTPRoundTripperImpl) dialOrGetTLSWithExpectedALPN(ctx context.Context, addr string, expectedH2 bool) (net.Conn, error) {
+	// accessDialingConnection 只保护连接缓存（pendingConn），不能包住拨号和握手。
+	// 这把锁所有 HTTPS 探测共用：握手期间一直持锁的话，一个接受了 TCP 却不回
+	// ServerHello 的目标会让其余探测每轮都排在它后面等满握手超时，健康站点被拖成超时。
 	r.accessDialingConnection.Lock()
-	defer r.accessDialingConnection.Unlock()
-
 	if r.getShouldConnectWithH1(addr) == expectedH2 {
+		r.accessDialingConnection.Unlock()
 		return nil, errEAGAIN
 	}
 
 	//Get a cached connection if possible to reduce preflight connection closed without sending data
-	if gconn := r.getConn(addr, expectedH2); gconn != nil {
+	gconn := r.getConn(addr, expectedH2)
+	r.accessDialingConnection.Unlock()
+	if gconn != nil {
 		return gconn, nil
 	}
 
@@ -168,7 +189,9 @@ func (r *uTLSHTTPRoundTripperImpl) dialOrGetTLSWithExpectedALPN(ctx context.Cont
 		return conn, err
 	}
 
+	r.accessDialingConnection.Lock()
 	r.putConn(addr, protocolIsH2, conn)
+	r.accessDialingConnection.Unlock()
 
 	if protocolIsH2 {
 		r.clearShouldConnectWithH1(addr)
@@ -203,8 +226,19 @@ func (r *uTLSHTTPRoundTripperImpl) dialTLS(ctx context.Context, addr string) (*u
 		dialer = proxyDialer.(proxy.ContextDialer)
 	}
 
+	// 握手必须有期限：对端接受了 TCP 连接却不回 ServerHello 时，没有期限的握手
+	// 会让这次请求永远不返回。
+	ctx, cancel := context.WithTimeout(ctx, tlsDialTimeout)
+	defer cancel()
+
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
+		return nil, err
+	}
+	// Bound the physical socket even if peer control frames keep an HTTP/2
+	// reader active after the last request has already finished.
+	if err := conn.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+		conn.Close()
 		return nil, err
 	}
 	uconn := utls.UClient(conn, config, r.clientHelloID)
@@ -216,37 +250,42 @@ func (r *uTLSHTTPRoundTripperImpl) dialTLS(ctx context.Context, addr string) (*u
 		}
 	}
 
-	err = uconn.Handshake()
+	err = uconn.HandshakeContext(ctx)
 	if err != nil {
+		// 握手失败的连接必须关闭，否则每次失败的探测都泄漏一个文件描述符。
+		uconn.Close()
 		return nil, err
 	}
+	// Browser presets rewrite the config during the initial handshake. Do
+	// not allow a second handshake on a live HTTP connection.
+	config.Renegotiation = utls.RenegotiateNever
 	return uconn, nil
 }
 
 func (r *uTLSHTTPRoundTripperImpl) init() {
-	min := 1 << 13
-	max := 1 << 14
-
+	// Probes discard response bodies. Avoid decompressing them and limit the
+	// memory retained per origin, including HPACK metadata and idle sockets.
 	r.httpsH2Transport = &http2.Transport{
-		DialTLS: func(network, addr string, cfg *tls.Config) (net.Conn, error) {
-			return r.dialOrGetTLSWithExpectedALPN(context.Background(), addr, true)
+		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+			return r.dialOrGetTLSWithExpectedALPN(ctx, addr, true)
 		},
-		MaxReadFrameSize:          16384,
-		MaxDecoderHeaderTableSize: uint32(rand.Intn(max-min) + min),
+		DisableCompression: true,
+		IdleConnTimeout:    15 * time.Second,
+		MaxHeaderListSize:  256 << 10,
+		MaxReadFrameSize:   16384,
+		// Repeated indexed names incur work proportional to their decoded
+		// length. Probes need little dynamic state, not a browser-sized table.
+		MaxDecoderHeaderTableSize: 256,
 	}
 	r.httpsH1Transport = &http.Transport{
+		DisableCompression:     true,
+		IdleConnTimeout:        15 * time.Second,
+		MaxResponseHeaderBytes: 256 << 10,
+		MaxIdleConns:           32,
 		DialTLSContext: func(ctx context.Context, network string, addr string) (net.Conn, error) {
 			return r.dialOrGetTLSWithExpectedALPN(ctx, addr, false)
 		},
 	}
-}
-
-func newUnclaimedConnection(conn net.Conn, expireTime time.Duration) *unclaimedConnection {
-	c := &unclaimedConnection{
-		Conn: conn,
-	}
-	time.AfterFunc(expireTime, c.tick)
-	return c
 }
 
 type unclaimedConnection struct {
